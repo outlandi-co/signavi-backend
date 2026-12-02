@@ -137,6 +137,7 @@ test("full five-source service detects positive Square history", async () => {
 
   const previousUri = process.env.V3_SANDBOX_MONGO_URI;
   const previousToken = process.env.SQUARE_SANDBOX_ACCESS_TOKEN;
+  const previousLocation = process.env.SQUARE_SANDBOX_LOCATION_ID;
 
   try {
     replica = await MongoMemoryReplSet.create({
@@ -154,6 +155,9 @@ test("full five-source service detects positive Square history", async () => {
     // Synthetic credential only, with the Square module mocked.
     process.env.SQUARE_SANDBOX_ACCESS_TOKEN =
       "synthetic_sdk_mock_only";
+
+    process.env.SQUARE_SANDBOX_LOCATION_ID =
+      "SYNTHETIC_SANDBOX_LOCATION";
 
     await mongoose.connect(storeUri, {
       serverSelectionTimeoutMS: 5000
@@ -309,6 +313,12 @@ test("full five-source service detects positive Square history", async () => {
         delete process.env.V3_SANDBOX_MONGO_URI;
       } else {
         process.env.V3_SANDBOX_MONGO_URI = previousUri;
+      }
+
+      if (previousLocation === undefined) {
+        delete process.env.SQUARE_SANDBOX_LOCATION_ID;
+      } else {
+        process.env.SQUARE_SANDBOX_LOCATION_ID = previousLocation;
       }
 
       if (previousToken === undefined) {
