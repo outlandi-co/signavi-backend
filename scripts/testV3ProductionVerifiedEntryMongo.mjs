@@ -1,3 +1,7 @@
+
+import {
+  coordinateV3ProductionReconciliationIsolated
+} from "../utils/coordinateV3ProductionReconciliationIsolated.js"
 import assert from "node:assert/strict"
 import mongoose from "mongoose"
 import { MongoMemoryReplSet } from "mongodb-memory-server"
@@ -166,6 +170,49 @@ try {
         }
       }
     })
+  }
+
+
+  // Test-only handoff: verify through the coordinator first.
+  // The existing verified-entry recorder independently verifies
+  // Square evidence again before opening its MongoDB transaction.
+  const previousLocation = process.env.SQUARE_PRODUCTION_LOCATION_ID
+
+  try {
+    process.env.SQUARE_PRODUCTION_LOCATION_ID = locationId
+
+    const verification =
+      await coordinateV3ProductionReconciliationIsolated({
+        orderId: id,
+        Order,
+        PaymentOperation,
+        readSquareEvidence: async ({ squareOrderId }) => {
+          assert.equal(squareOrderId, squareId)
+
+          return {
+            payment,
+            squareOrder
+          }
+        }
+      })
+
+    assert.equal(verification.verified, true)
+    assert.equal(verification.recorded, false)
+    assert.equal(verification.databaseWriteAuthorized, false)
+    assert.equal(verification.squarePaymentId, paymentId)
+
+    const beforeRecording = await Order.findById(id).lean()
+    assert.equal(beforeRecording.paymentStatus, "unpaid")
+
+    console.log(
+      "PASS: Coordinator verification precedes isolated recording"
+    )
+  } finally {
+    if (previousLocation === undefined) {
+      delete process.env.SQUARE_PRODUCTION_LOCATION_ID
+    } else {
+      process.env.SQUARE_PRODUCTION_LOCATION_ID = previousLocation
+    }
   }
 
   const success = await verifyAndRecord()
