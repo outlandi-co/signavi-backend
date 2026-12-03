@@ -38,6 +38,7 @@ const operationModel = {
     countCalls++
 
     assert.deepEqual(filter, {
+      environment: "production",
       status: "reconciliation_required"
     })
 
@@ -52,6 +53,7 @@ const operationModel = {
     findCalls++
 
     assert.deepEqual(filter, {
+      environment: "production",
       status: "reconciliation_required"
     })
 

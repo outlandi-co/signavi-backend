@@ -13,7 +13,7 @@ const router = express.Router()
  */
 router.get("/v3/reconciliation", async (_req, res) => {
   try {
-    const filter = { status: "reconciliation_required" }
+    const filter = { environment: "production", status: "reconciliation_required" }
 
     const [total, operations] = await Promise.all([
       SmartShippingV3PaymentOperation.countDocuments(filter),
