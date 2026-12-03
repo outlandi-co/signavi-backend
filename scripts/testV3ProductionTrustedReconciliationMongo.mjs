@@ -944,6 +944,279 @@ try {
     "PASS: Ambiguous commit used one recording transaction"
   )
 
+
+  // Pre-commit failure: Reservation and PaymentOperation updates
+  // execute inside the transaction, then the Order update fails.
+  // None of the three changes may become durable.
+  const rollbackId = "507f191e810c19729de8640f"
+  const rollbackKey =
+    "signavi-v3-production-purchase-" + rollbackId
+  const rollbackReference =
+    createV3SquareSafeCheckoutReference({ orderId: rollbackId })
+  const rollbackSquareOrderId = "isolated-square-order-rollback"
+  const rollbackPaymentId = "isolated-square-payment-rollback"
+
+  await Order.create({
+    _id: rollbackId,
+    status: "payment_required",
+    paymentStatus: "unpaid",
+    squareEnvironment: "production",
+    squareExpectedAmountCents: 100,
+    currency: "USD",
+    squarePaymentId: "",
+    squareOrderId: ""
+  })
+
+  await Reservation.create({
+    environment: "production",
+    orderId: rollbackId,
+    purchaseKey: rollbackKey,
+    idempotencyKey: rollbackKey,
+    claimedByDocumentType: "order",
+    claimedByDocumentId: rollbackId,
+    status: "claim_pending",
+    attemptClaimedAt: new Date()
+  })
+
+  await PaymentOperation.create({
+    environment: "production",
+    orderId: rollbackId,
+    idempotencyKey: rollbackKey,
+    checkoutReferenceId: rollbackReference,
+    amountCents: 100,
+    status: "reconciliation_required",
+    squareCreationAttemptClaimedAt: new Date(),
+    requestOwner: "rollback-test-owner",
+    squareOrderId: rollbackSquareOrderId,
+    squarePaymentLinkId: "rollback-test-link",
+    paymentUrl: "https://square.link/u/rollback-test"
+  })
+
+  const readRollbackState = async () => ({
+    order: await Order.findById(rollbackId).lean(),
+    reservation: await Reservation.findOne({
+      environment: "production",
+      orderId: rollbackId,
+      purchaseKey: rollbackKey
+    }).lean(),
+    operation: await PaymentOperation.findOne({
+      environment: "production",
+      orderId: rollbackId,
+      idempotencyKey: rollbackKey
+    }).lean()
+  })
+
+  const rollbackBefore = await readRollbackState()
+
+  assert.ok(rollbackBefore.order)
+  assert.ok(rollbackBefore.reservation)
+  assert.ok(rollbackBefore.operation)
+
+  let startedSessions = 0
+  let abortCalls = 0
+  let commitCallsBeforeFailure = 0
+  let reservationUpdateCalls = 0
+  let operationUpdateCalls = 0
+  let blockedOrderUpdates = 0
+  let rollbackEvidenceReads = 0
+
+  const rollbackConnection = {
+    async startSession() {
+      startedSessions++
+
+      const session = await mongoose.connection.startSession()
+
+      const originalAbort =
+        session.abortTransaction.bind(session)
+      const originalCommit =
+        session.commitTransaction.bind(session)
+
+      session.abortTransaction = async (...args) => {
+        abortCalls++
+        return originalAbort(...args)
+      }
+
+      session.commitTransaction = async (...args) => {
+        commitCallsBeforeFailure++
+        return originalCommit(...args)
+      }
+
+      return session
+    }
+  }
+
+  const rollbackReservationModel = {
+    findOne: (...args) => Reservation.findOne(...args),
+    updateOne: async (...args) => {
+      reservationUpdateCalls++
+      return Reservation.updateOne(...args)
+    }
+  }
+
+  const rollbackOperationModel = {
+    findOne: (...args) => PaymentOperation.findOne(...args),
+    updateOne: async (...args) => {
+      operationUpdateCalls++
+      return PaymentOperation.updateOne(...args)
+    }
+  }
+
+  const rollbackOrderModel = {
+    findById: (...args) => Order.findById(...args),
+    findOne: (...args) => Order.findOne(...args),
+    updateOne: async () => {
+      blockedOrderUpdates++
+      throw new Error("SIMULATED_PRE_COMMIT_ORDER_FAILURE")
+    }
+  }
+
+  await assert.rejects(
+    reconcileV3ProductionPaymentTrusted({
+      orderId: rollbackId,
+      testDependencies: {
+        ...testDependencies,
+        connection: rollbackConnection,
+        Order: rollbackOrderModel,
+        Reservation: rollbackReservationModel,
+        PaymentOperation: rollbackOperationModel,
+        readSquareEvidence: async ({ squareOrderId }) => {
+          rollbackEvidenceReads++
+
+          assert.equal(
+            squareOrderId,
+            rollbackSquareOrderId
+          )
+
+          return {
+            payment: {
+              ...payment,
+              id: rollbackPaymentId,
+              order_id: rollbackSquareOrderId
+            },
+            squareOrder: {
+              ...squareOrder,
+              id: rollbackSquareOrderId,
+              reference_id: rollbackReference
+            }
+          }
+        }
+      }
+    }),
+    /SIMULATED_PRE_COMMIT_ORDER_FAILURE/
+  )
+
+  const rollbackAfter = await readRollbackState()
+
+  assert.deepEqual(rollbackAfter, rollbackBefore)
+
+  assert.equal(startedSessions, 1)
+  assert.equal(abortCalls, 1)
+  assert.equal(commitCallsBeforeFailure, 0)
+  assert.equal(reservationUpdateCalls, 1)
+  assert.equal(operationUpdateCalls, 1)
+  assert.equal(blockedOrderUpdates, 1)
+  assert.equal(rollbackEvidenceReads, 1)
+
+  assert.equal(rollbackAfter.order.status, "payment_required")
+  assert.equal(rollbackAfter.order.paymentStatus, "unpaid")
+  assert.equal(
+    rollbackAfter.reservation.status,
+    "claim_pending"
+  )
+  assert.equal(
+    rollbackAfter.operation.status,
+    "reconciliation_required"
+  )
+
+  console.log("PASS: Pre-commit failure rolled back all records")
+  console.log("PASS: Exactly one transaction abort")
+  console.log("PASS: No commit attempt after pre-commit failure")
+  console.log("PASS: No automatic recording retry")
+
+
+  // The rollback fixture remains unpaid after Step 198.
+  // Attempt recording again with a real MongoDB session.
+  // Replace commitTransaction with an abort followed by an
+  // ambiguous error: the recorder must inspect durable state.
+  let abortedCommitCalls = 0
+  let abortedSessions = 0
+  let abortedEvidenceReads = 0
+
+  const abortInsteadOfCommitConnection = {
+    async startSession() {
+      abortedSessions++
+
+      const session = await mongoose.connection.startSession()
+      const actualAbort = session.abortTransaction.bind(session)
+
+      session.commitTransaction = async () => {
+        abortedCommitCalls++
+        await actualAbort()
+
+        const error = new Error("SIMULATED_COMMIT_ACK_UNKNOWN")
+        error.hasErrorLabel = label =>
+          label === "UnknownTransactionCommitResult"
+
+        throw error
+      }
+
+      return session
+    }
+  }
+
+  const beforeAmbiguousAbort = await readRollbackState()
+
+  const ambiguousAbortResult =
+    await reconcileV3ProductionPaymentTrusted({
+      orderId: rollbackId,
+      testDependencies: {
+        ...testDependencies,
+        connection: abortInsteadOfCommitConnection,
+        readSquareEvidence: async ({ squareOrderId }) => {
+          abortedEvidenceReads++
+          assert.equal(squareOrderId, rollbackSquareOrderId)
+
+          return {
+            payment: {
+              ...payment,
+              id: rollbackPaymentId,
+              order_id: rollbackSquareOrderId
+            },
+            squareOrder: {
+              ...squareOrder,
+              id: rollbackSquareOrderId,
+              reference_id: rollbackReference
+            }
+          }
+        }
+      }
+    })
+
+  assert.equal(ambiguousAbortResult.recorded, false)
+  assert.equal(ambiguousAbortResult.outcome, "unknown")
+  assert.equal(
+    ambiguousAbortResult.reason,
+    "PAYMENT_NOT_RECORDED"
+  )
+  assert.equal(ambiguousAbortResult.retryAuthorized, false)
+  assert.equal(
+    ambiguousAbortResult.squareCreationAuthorized,
+    false
+  )
+  assert.equal(
+    ambiguousAbortResult.databaseWriteAuthorized,
+    false
+  )
+
+  assert.equal(abortedSessions, 1)
+  assert.equal(abortedCommitCalls, 1)
+  assert.equal(abortedEvidenceReads, 1)
+  assert.deepEqual(await readRollbackState(), beforeAmbiguousAbort)
+
+  console.log("PASS: Aborted ambiguous commit remains unresolved")
+  console.log("PASS: No durable recording after ambiguous abort")
+  console.log("PASS: One commit attempt, no automatic retry")
+
   console.log("TRUSTED V3 RECONCILIATION MONGODB: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
   console.log("SQUARE: SYNTHETIC EVIDENCE ONLY")
