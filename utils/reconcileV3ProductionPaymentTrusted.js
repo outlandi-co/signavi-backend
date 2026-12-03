@@ -1,3 +1,6 @@
+import {
+  inspectV3TrustedReconciliationOutcome
+} from "./inspectV3TrustedReconciliationOutcome.js"
 ﻿import mongoose from "mongoose"
 
 import {
@@ -141,9 +144,17 @@ export async function reconcileV3ProductionPaymentTrusted({
   const session = await connection.startSession()
 
   let recorded = false
+  let commitAttempted = false
+  let sessionClosed = false
 
   try {
-    await session.withTransaction(async () => {
+    session.startTransaction({
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+      maxCommitTimeMS: 5000
+    })
+
+    await (async () => {
       recorded = false
 
       const currentOrder = await Order.findOne({
@@ -247,7 +258,10 @@ export async function reconcileV3ProductionPaymentTrusted({
       }
 
       recorded = true
-    }, { maxCommitTimeMS: 5000 })
+    })()
+
+    commitAttempted = true
+    await session.commitTransaction()
 
     return Object.freeze({
       recorded,
@@ -256,7 +270,60 @@ export async function reconcileV3ProductionPaymentTrusted({
       squareCreationAuthorized: false,
       retryAuthorized: false
     })
+} catch (error) {
+    if (!commitAttempted) {
+      // Pre-commit failure: abort without attempting recovery
+      // or another recording transaction.
+      if (session.inTransaction()) {
+        try {
+          await session.abortTransaction()
+        } catch {
+          // Preserve the original transaction error.
+        }
+      }
+
+      throw error
+    }
+
+    // Any failure after commitTransaction was attempted
+    // is treated as potentially ambiguous, even without
+    // a MongoDB error label.
+    try {
+      await session.endSession()
+      sessionClosed = true
+    } catch {
+      return Object.freeze({
+        recorded: false,
+        outcome: "unknown",
+        reason: "SESSION_CLOSE_FAILED",
+        databaseWriteAuthorized: false,
+        squareCreationAuthorized: false,
+        retryAuthorized: false
+      })
+    }
+
+    const durable =
+      await inspectV3TrustedReconciliationOutcome({
+        orderId: id,
+        squarePaymentId: binding.squarePaymentId,
+        squareOrderId: binding.squareOrderId,
+        amountCents: binding.amountCents,
+        Order,
+        Reservation,
+        PaymentOperation
+      })
+
+    return Object.freeze({
+      recorded: false,
+      outcome: durable.outcome,
+      reason: durable.reason,
+      databaseWriteAuthorized: false,
+      squareCreationAuthorized: false,
+      retryAuthorized: false
+    })
   } finally {
-    await session.endSession()
+    if (!sessionClosed) {
+      await session.endSession()
+    }
   }
 }

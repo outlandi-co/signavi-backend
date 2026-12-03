@@ -1,4 +1,10 @@
 import {
+  recoverV3TrustedRecordingAcknowledgement
+} from "../utils/recoverV3TrustedRecordingAcknowledgement.js"
+import {
+  inspectV3TrustedReconciliationOutcome
+} from "../utils/inspectV3TrustedReconciliationOutcome.js"
+import {
   createV3TrustedReconciliationAdapter
 } from "../utils/createV3TrustedReconciliationAdapter.js"
 ﻿import assert from "node:assert/strict"
@@ -226,6 +232,26 @@ try {
 
   console.log("PASS: Invalid Square evidence rejected without writes")
 
+
+  const recoveryInput = {
+    orderId: id,
+    squarePaymentId: paymentId,
+    squareOrderId: squareId,
+    amountCents: 100,
+    Order,
+    Reservation,
+    PaymentOperation
+  }
+
+  const unpaidRecovery =
+    await inspectV3TrustedReconciliationOutcome(recoveryInput)
+
+  assert.equal(unpaidRecovery.outcome, "unknown")
+  assert.equal(unpaidRecovery.reason, "PAYMENT_NOT_RECORDED")
+  assert.equal(unpaidRecovery.retryAuthorized, false)
+
+  console.log("PASS: Three-record recovery holds unpaid payment")
+
   const first = await reconcileV3ProductionPaymentTrusted({
     orderId: id,
     testDependencies
@@ -248,6 +274,50 @@ try {
   assert.equal(savedOperation.status, "completed")
 
   console.log("PASS: Trusted reconciliation records verified payment")
+
+
+  const paidRecovery =
+    await inspectV3TrustedReconciliationOutcome(recoveryInput)
+
+  assert.equal(
+    paidRecovery.outcome,
+    "matching_payment_recorded"
+  )
+  assert.equal(
+    paidRecovery.reason,
+    "EXACT_DURABLE_THREE_RECORD_MATCH"
+  )
+  assert.equal(paidRecovery.retryAuthorized, false)
+  assert.equal(paidRecovery.paymentCreationAuthorized, false)
+  assert.equal(paidRecovery.databaseWriteAuthorized, false)
+
+  console.log("PASS: Three-record recovery identifies durable payment")
+
+  await PaymentOperation.updateOne({
+    environment: "production",
+    orderId: id
+  }, {
+    $set: { status: "reconciliation_required" }
+  })
+
+  const inconsistentRecovery =
+    await inspectV3TrustedReconciliationOutcome(recoveryInput)
+
+  assert.equal(inconsistentRecovery.outcome, "hold")
+  assert.equal(
+    inconsistentRecovery.reason,
+    "CONFLICTING_PAID_STATE"
+  )
+  assert.equal(inconsistentRecovery.retryAuthorized, false)
+
+  await PaymentOperation.updateOne({
+    environment: "production",
+    orderId: id
+  }, {
+    $set: { status: "completed" }
+  })
+
+  console.log("PASS: Three-record recovery holds inconsistent state")
 
   const replay = await reconcileV3ProductionPaymentTrusted({
     orderId: id,
@@ -588,6 +658,291 @@ try {
   assert.equal(sdkPaymentReads, 3)
 
   console.log("PASS: Square SDK adapter recognizes paid replay")
+
+
+  // Fourth isolated order: commit succeeds but its acknowledgment is lost.
+  const lostId = "507f191e810c19729de8640c"
+  const lostKey = "signavi-v3-production-purchase-" + lostId
+  const lostReference =
+    createV3SquareSafeCheckoutReference({ orderId: lostId })
+  const lostSquareOrderId = "isolated-square-order-lost-ack"
+  const lostPaymentId = "isolated-square-payment-lost-ack"
+
+  await Order.create({
+    _id: lostId,
+    status: "payment_required",
+    paymentStatus: "unpaid",
+    squareEnvironment: "production",
+    squareExpectedAmountCents: 100,
+    currency: "USD",
+    squarePaymentId: "",
+    squareOrderId: ""
+  })
+
+  await Reservation.create({
+    environment: "production",
+    orderId: lostId,
+    purchaseKey: lostKey,
+    idempotencyKey: lostKey,
+    claimedByDocumentType: "order",
+    claimedByDocumentId: lostId,
+    status: "claim_pending",
+    attemptClaimedAt: new Date()
+  })
+
+  await PaymentOperation.create({
+    environment: "production",
+    orderId: lostId,
+    idempotencyKey: lostKey,
+    checkoutReferenceId: lostReference,
+    amountCents: 100,
+    status: "reconciliation_required",
+    squareCreationAttemptClaimedAt: new Date(),
+    requestOwner: "lost-ack-test-owner",
+    squareOrderId: lostSquareOrderId,
+    squarePaymentLinkId: "lost-ack-link",
+    paymentUrl: "https://square.link/u/lost-ack"
+  })
+
+  let recordingAttempts = 0
+  let lostEvidenceLookups = 0
+
+  const lostDependencies = {
+    ...testDependencies,
+    readSquareEvidence: async ({ squareOrderId }) => {
+      lostEvidenceLookups++
+      assert.equal(squareOrderId, lostSquareOrderId)
+
+      return {
+        payment: {
+          ...payment,
+          id: lostPaymentId,
+          order_id: lostSquareOrderId
+        },
+        squareOrder: {
+          ...squareOrder,
+          id: lostSquareOrderId,
+          reference_id: lostReference
+        }
+      }
+    }
+  }
+
+  const recovered = await recoverV3TrustedRecordingAcknowledgement({
+    recoveryInput: {
+      orderId: lostId,
+      squarePaymentId: lostPaymentId,
+      squareOrderId: lostSquareOrderId,
+      amountCents: 100,
+      Order,
+      Reservation,
+      PaymentOperation
+    },
+    attemptRecording: async () => {
+      recordingAttempts++
+
+      const committed = await reconcileV3ProductionPaymentTrusted({
+        orderId: lostId,
+        testDependencies: lostDependencies
+      })
+
+      assert.equal(committed.recorded, true)
+
+      // The transaction committed, but the caller never
+      // received a successful acknowledgment.
+      throw new Error("SIMULATED_ACKNOWLEDGMENT_LOST")
+    }
+  })
+
+  assert.equal(
+    recovered.outcome,
+    "matching_payment_recorded"
+  )
+  assert.equal(
+    recovered.reason,
+    "EXACT_DURABLE_THREE_RECORD_MATCH"
+  )
+  assert.equal(recovered.retryAuthorized, false)
+  assert.equal(recovered.paymentCreationAuthorized, false)
+  assert.equal(recovered.databaseWriteAuthorized, false)
+
+  assert.equal(recordingAttempts, 1)
+  assert.equal(lostEvidenceLookups, 1)
+
+  const durableOrder = await Order.findById(lostId).lean()
+  const durableOperation = await PaymentOperation.findOne({
+    environment: "production",
+    orderId: lostId
+  }).lean()
+
+  assert.equal(durableOrder.status, "paid")
+  assert.equal(durableOrder.squarePaymentId, lostPaymentId)
+  assert.equal(durableOperation.status, "completed")
+
+  console.log(
+    "PASS: Lost acknowledgment recovered from durable state"
+  )
+  console.log(
+    "PASS: Recovery made exactly one recording attempt"
+  )
+
+
+  // Simulate a driver-reported ambiguous commit after MongoDB
+  // has durably committed all three transaction updates.
+  const ambiguousId = "507f191e810c19729de8640d"
+  const ambiguousKey =
+    "signavi-v3-production-purchase-" + ambiguousId
+  const ambiguousReference =
+    createV3SquareSafeCheckoutReference({
+      orderId: ambiguousId
+    })
+
+  const ambiguousSquareOrderId =
+    "isolated-square-order-ambiguous"
+  const ambiguousPaymentId =
+    "isolated-square-payment-ambiguous"
+
+  await Order.create({
+    _id: ambiguousId,
+    status: "payment_required",
+    paymentStatus: "unpaid",
+    squareEnvironment: "production",
+    squareExpectedAmountCents: 100,
+    currency: "USD",
+    squarePaymentId: "",
+    squareOrderId: ""
+  })
+
+  await Reservation.create({
+    environment: "production",
+    orderId: ambiguousId,
+    purchaseKey: ambiguousKey,
+    idempotencyKey: ambiguousKey,
+    claimedByDocumentType: "order",
+    claimedByDocumentId: ambiguousId,
+    status: "claim_pending",
+    attemptClaimedAt: new Date()
+  })
+
+  await PaymentOperation.create({
+    environment: "production",
+    orderId: ambiguousId,
+    idempotencyKey: ambiguousKey,
+    checkoutReferenceId: ambiguousReference,
+    amountCents: 100,
+    status: "reconciliation_required",
+    squareCreationAttemptClaimedAt: new Date(),
+    requestOwner: "ambiguous-test-owner",
+    squareOrderId: ambiguousSquareOrderId,
+    squarePaymentLinkId: "ambiguous-link",
+    paymentUrl: "https://square.link/u/ambiguous"
+  })
+
+  let sessionsStarted = 0
+  let commitCalls = 0
+  let evidenceReads = 0
+
+
+  const ambiguousConnection = {
+    async startSession() {
+      sessionsStarted++
+
+      // Return a REAL MongoDB ClientSession.
+      const session = await mongoose.connection.startSession()
+
+
+      const originalCommitTransaction =
+        session.commitTransaction.bind(session)
+
+      session.commitTransaction = async (...args) => {
+        commitCalls++
+
+        await originalCommitTransaction(...args)
+
+        const error = new Error("SIMULATED_UNKNOWN_COMMIT")
+        error.hasErrorLabel = label =>
+          label === "UnknownTransactionCommitResult"
+
+        throw error
+      }
+
+      return session
+    }
+  }
+
+  const ambiguousResult =
+    await reconcileV3ProductionPaymentTrusted({
+      orderId: ambiguousId,
+      testDependencies: {
+        ...testDependencies,
+        connection: ambiguousConnection,
+        readSquareEvidence: async ({ squareOrderId }) => {
+          evidenceReads++
+          assert.equal(
+            squareOrderId,
+            ambiguousSquareOrderId
+          )
+
+          return {
+            payment: {
+              ...payment,
+              id: ambiguousPaymentId,
+              order_id: ambiguousSquareOrderId
+            },
+            squareOrder: {
+              ...squareOrder,
+              id: ambiguousSquareOrderId,
+              reference_id: ambiguousReference
+            }
+          }
+        }
+      }
+    })
+
+  assert.equal(
+    ambiguousResult.outcome,
+    "matching_payment_recorded"
+  )
+  assert.equal(
+    ambiguousResult.reason,
+    "EXACT_DURABLE_THREE_RECORD_MATCH"
+  )
+  assert.equal(ambiguousResult.recorded, false)
+  assert.equal(ambiguousResult.retryAuthorized, false)
+  assert.equal(
+    ambiguousResult.squareCreationAuthorized,
+    false
+  )
+
+  assert.equal(sessionsStarted, 1)
+  assert.equal(commitCalls, 1)
+  assert.equal(evidenceReads, 1)
+
+  const ambiguousSavedOrder =
+    await Order.findById(ambiguousId).lean()
+
+  const ambiguousSavedOperation =
+    await PaymentOperation.findOne({
+      environment: "production",
+      orderId: ambiguousId
+    }).lean()
+
+  assert.equal(ambiguousSavedOrder.status, "paid")
+  assert.equal(
+    ambiguousSavedOrder.squarePaymentId,
+    ambiguousPaymentId
+  )
+  assert.equal(
+    ambiguousSavedOperation.status,
+    "completed"
+  )
+
+  console.log(
+    "PASS: Labeled commit ambiguity recovered durable payment"
+  )
+  console.log(
+    "PASS: Ambiguous commit used one recording transaction"
+  )
 
   console.log("TRUSTED V3 RECONCILIATION MONGODB: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
