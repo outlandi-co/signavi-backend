@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import {
+  readV3ProductionRecoveryInventoryTestOnly
+} from "../utils/readV3ProductionRecoveryInventoryTestOnly.js"
+import {
   createV3SquareSafeCheckoutReference
 } from "../utils/smartShippingV3CheckoutReference.js"
 import {
@@ -105,31 +108,20 @@ try {
 
   const before = await readAll()
 
-  const operations = await operationCollection.find({
-    environment: "production",
-    status: {
-      $in: ["reconciliation_required", "completed"]
-    }
-  }).toArray()
-
-  const inventory = []
-
-  for (const operation of operations) {
-    const orderId = operation.orderId
-
-    const [order, reservation] = await Promise.all([
-      orderCollection.findOne({ _id: orderId }),
-      reservationCollection.findOne({
-        orderId,
-        environment: "production"
-      })
-    ])
-
-    inventory.push({
-      orderId: String(orderId),
-      ...classify({ order, reservation, operation })
+  const result =
+    await readV3ProductionRecoveryInventoryTestOnly({
+      orderCollection,
+      reservationCollection,
+      operationCollection
     })
-  }
+
+  assert.equal(result.total, 4)
+  assert.equal(result.returned, 4)
+  assert.equal(result.authoritativeSquareEvidence, false)
+
+  const inventory = result.items
+
+  console.log("PASS: Read-only coordinator loaded production records")
 
   assert.equal(inventory.length, 4)
 
@@ -217,6 +209,293 @@ try {
   console.log("PASS: Inconsistent records held for review")
   console.log("PASS: All four classifications forbid writes and retries")
   console.log("PASS: Inventory preserves all database records")
+
+  const limited =
+    await readV3ProductionRecoveryInventoryTestOnly({
+      orderCollection,
+      reservationCollection,
+      operationCollection,
+      limit: 2
+    })
+
+  assert.equal(limited.total, 4)
+  assert.equal(limited.returned, 2)
+  assert.equal(limited.items.length, 2)
+  assert.equal(limited.authoritativeSquareEvidence, false)
+
+  console.log("PASS: Inventory respects result limit")
+
+  for (const invalidLimit of [0, -1, 101, "25", NaN]) {
+    await assert.rejects(
+      readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection,
+        limit: invalidLimit
+      }),
+      /INVALID_INVENTORY_LIMIT/
+    )
+  }
+
+  console.log("PASS: Invalid inventory limits rejected")
+
+  const sandboxId =
+    new mongoose.Types.ObjectId("507f191e810c19729de86505")
+
+  await operationCollection.insertOne({
+    orderId: sandboxId,
+    environment: "sandbox",
+    status: "reconciliation_required",
+    updatedAt: new Date("2099-01-01T00:00:00Z")
+  })
+
+  try {
+    const sandboxCheck =
+      await readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection
+      })
+
+    assert.equal(sandboxCheck.total, 4)
+    assert.equal(sandboxCheck.returned, 4)
+
+    assert.equal(
+      sandboxCheck.items.some(
+        item => item.orderId === String(sandboxId)
+      ),
+      false
+    )
+  } finally {
+    await operationCollection.deleteOne({
+      orderId: sandboxId
+    })
+  }
+
+  console.log("PASS: Sandbox operations excluded")
+
+  await assert.rejects(
+    readV3ProductionRecoveryInventoryTestOnly({
+      orderCollection,
+      reservationCollection,
+      operationCollection: {
+        countDocuments: async () => {
+          throw new Error("SYNTHETIC_DATABASE_READ_FAILED")
+        },
+        find: (...args) => operationCollection.find(...args)
+      }
+    }),
+    /SYNTHETIC_DATABASE_READ_FAILED/
+  )
+
+  console.log("PASS: Database read failure propagates")
+
+  const previousEnvironment = process.env.NODE_ENV
+
+  try {
+    process.env.NODE_ENV = "production"
+
+    await assert.rejects(
+      readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection
+      }),
+      /PRODUCTION_RECOVERY_INVENTORY_DISABLED/
+    )
+  } finally {
+    process.env.NODE_ENV = previousEnvironment
+  }
+
+  console.log("PASS: Coordinator rejects production execution")
+
+  assert.deepEqual(await readAll(), before)
+
+  console.log("PASS: Extended tests leave fixtures unchanged")
+
+
+  // Snapshot reads use the same isolated MongoDB replica set.
+  const snapshotSession =
+    await mongoose.connection.getClient().startSession()
+
+  try {
+    await assert.rejects(
+      readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection,
+        session: snapshotSession
+      }),
+      /ACTIVE_READ_TRANSACTION_REQUIRED/
+    )
+
+    console.log("PASS: Inactive snapshot session rejected")
+
+    snapshotSession.startTransaction({
+      readConcern: { level: "snapshot" }
+    })
+
+    const snapshot =
+      await readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection,
+        session: snapshotSession
+      })
+
+    assert.equal(snapshot.total, 4)
+    assert.equal(snapshot.returned, 4)
+    assert.equal(snapshot.authoritativeSquareEvidence, false)
+
+    const snapshotById = new Map(
+      snapshot.items.map(item => [item.orderId, item])
+    )
+
+    assert.equal(
+      snapshotById.get(ids[0]).classification,
+      "checkout_unresolved"
+    )
+    assert.equal(
+      snapshotById.get(ids[1]).classification,
+      "payment_evidence_required"
+    )
+    assert.equal(
+      snapshotById.get(ids[2]).classification,
+      "recorded_consistent"
+    )
+    assert.equal(
+      snapshotById.get(ids[3]).classification,
+      "inconsistent_records"
+    )
+
+    console.log("PASS: Snapshot transaction reads all three collections")
+  } finally {
+    if (snapshotSession.inTransaction()) {
+      await snapshotSession.abortTransaction()
+    }
+    await snapshotSession.endSession()
+  }
+
+  assert.deepEqual(await readAll(), before)
+  console.log("PASS: Snapshot inventory performs no writes")
+
+  // Begin an isolated snapshot before a separate database write.
+  // No transaction sharing or simultaneous session operations.
+  const concurrentSession =
+    mongoose.connection.getClient().startSession()
+
+  const concurrentOrderId =
+    new mongoose.Types.ObjectId(ids[1])
+
+  let originalPaymentStatusChanged = false
+
+  try {
+    concurrentSession.startTransaction({
+      readConcern: { level: "snapshot" }
+    })
+
+    const firstSnapshot =
+      await readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection,
+        session: concurrentSession
+      })
+
+    const firstRecord = firstSnapshot.items.find(
+      item => item.orderId === ids[1]
+    )
+
+    assert.equal(
+      firstRecord.classification,
+      "payment_evidence_required"
+    )
+
+    // This write intentionally happens OUTSIDE the snapshot,
+    // against disposable MongoDB data only.
+    const changed = await orderCollection.updateOne(
+      {
+        _id: concurrentOrderId,
+        paymentStatus: "unpaid"
+      },
+      {
+        $set: { paymentStatus: "paid" }
+      }
+    )
+
+    assert.equal(changed.modifiedCount, 1)
+    originalPaymentStatusChanged = true
+
+    const liveOrder =
+      await orderCollection.findOne({
+        _id: concurrentOrderId
+      })
+
+    assert.equal(liveOrder.paymentStatus, "paid")
+
+    const liveInventory =
+      await readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection
+      })
+
+    assert.equal(
+      liveInventory.items.find(
+        item => item.orderId === ids[1]
+      ).classification,
+      "inconsistent_records"
+    )
+
+    console.log("PASS: Live inventory sees changed order state")
+
+    // The original transaction must retain its earlier view.
+    const secondSnapshot =
+      await readV3ProductionRecoveryInventoryTestOnly({
+        orderCollection,
+        reservationCollection,
+        operationCollection,
+        session: concurrentSession
+      })
+
+    assert.equal(
+      secondSnapshot.items.find(
+        item => item.orderId === ids[1]
+      ).classification,
+      "payment_evidence_required"
+    )
+
+    console.log("PASS: Snapshot survives concurrent order update")
+  } finally {
+    try {
+      if (concurrentSession.inTransaction()) {
+        await concurrentSession.abortTransaction()
+      }
+    } finally {
+      await concurrentSession.endSession()
+
+      if (originalPaymentStatusChanged) {
+        const restored = await orderCollection.updateOne(
+          {
+            _id: concurrentOrderId,
+            paymentStatus: "paid"
+          },
+          {
+            $set: { paymentStatus: "unpaid" }
+          }
+        )
+
+        assert.equal(restored.modifiedCount, 1)
+      }
+    }
+  }
+
+  assert.deepEqual(await readAll(), before)
+
+  console.log("PASS: Concurrent snapshot test restored fixtures")
+
+
+
   console.log("PRODUCTION V3 RECOVERY INVENTORY TEST: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
   console.log("SQUARE: NO SDK OR LIVE REQUESTS")
