@@ -506,7 +506,136 @@ test("real Square webhook rejects unsafe requests without writes", {
 
     console.log("PASS: No external HTTP requests")
     console.log("PASS: No MongoDB payment writes")
-    console.log("REAL SQUARE WEBHOOK SMOKE TEST: PASSED")
+
+    // The real HTTP webhook has finished its no-write checks.
+    // Invoke the trusted adapter SEPARATELY, in test mode.
+    // This is NOT a production webhook recording path.
+    assert.equal(process.env.NODE_ENV, "test")
+    assert.equal(
+      process.env.SQUARE_PRODUCTION_LOCATION_ID,
+      "synthetic-test-location"
+    )
+
+    const {
+      createV3TrustedReconciliationAdapter
+    } = await import(
+      "../utils/createV3TrustedReconciliationAdapter.js"
+    )
+
+    let sdkOrderReads = 0
+    let sdkPaymentReads = 0
+
+    const syntheticSquareClient = {
+      orders: {
+        get: async (request, options) => {
+          sdkOrderReads++
+          assert.deepEqual(request, {
+            orderId: "synthetic-square-order"
+          })
+          assert.equal(options.maxRetries, 0)
+
+          return {
+            order: {
+              id: "synthetic-square-order",
+              locationId: "synthetic-test-location",
+              referenceId: reference,
+              totalMoney: {
+                amount: 100n,
+                currency: "USD"
+              },
+              tenders: [{
+                paymentId: "synthetic-completed-payment"
+              }]
+            }
+          }
+        }
+      },
+      payments: {
+        get: async (request, options) => {
+          sdkPaymentReads++
+          assert.deepEqual(request, {
+            paymentId: "synthetic-completed-payment"
+          })
+          assert.equal(options.maxRetries, 0)
+
+          return {
+            payment: {
+              id: "synthetic-completed-payment",
+              orderId: "synthetic-square-order",
+              locationId: "synthetic-test-location",
+              status: "COMPLETED",
+              amountMoney: {
+                amount: 100n,
+                currency: "USD"
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const adapter = createV3TrustedReconciliationAdapter({
+      testClient: syntheticSquareClient,
+      testDependencies: {
+        connection: mongoose.connection,
+        Order,
+        Reservation,
+        PaymentOperation,
+        expectedLocationId: "synthetic-test-location"
+      }
+    })
+
+    const recorded = await adapter.reconcile({
+      orderId: id
+    })
+
+    assert.equal(recorded.recorded, true)
+    assert.equal(recorded.retryAuthorized, false)
+    assert.equal(recorded.squareCreationAuthorized, false)
+
+    const paidState = await readState()
+
+    assert.equal(paidState.order.status, "paid")
+    assert.equal(paidState.order.paymentStatus, "paid")
+    assert.equal(
+      paidState.order.squarePaymentId,
+      "synthetic-completed-payment"
+    )
+    assert.equal(
+      paidState.order.squareOrderId,
+      "synthetic-square-order"
+    )
+    assert.equal(
+      paidState.operation.status,
+      "completed"
+    )
+    assert.equal(
+      paidState.reservation.status,
+      "claim_pending"
+    )
+
+    console.log("PASS: Test-only adapter recorded payment")
+
+    const replay = await adapter.reconcile({
+      orderId: id
+    })
+
+    assert.equal(replay.recorded, false)
+    assert.equal(replay.replay, true)
+    assert.equal(replay.retryAuthorized, false)
+
+    const afterReplay = await readState()
+
+    assert.deepEqual(afterReplay, paidState)
+    assert.equal(sdkOrderReads, 2)
+    assert.equal(sdkPaymentReads, 2)
+    assert.deepEqual(externalAttempts, [])
+
+    console.log("PASS: Test-only adapter recognized exact replay")
+    console.log("PASS: Same V3 records verified then recorded")
+    console.log("PASS: Square SDK made no real network requests")
+
+    console.log("REAL WEBHOOK + TEST-ONLY ADAPTER: PASSED")
     console.log("DATABASE: ISOLATED REPLICA SET")
     console.log("SQUARE: NO LIVE REQUESTS")
   } finally {
