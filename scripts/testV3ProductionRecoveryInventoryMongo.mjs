@@ -574,6 +574,148 @@ try {
   assert.deepEqual(await readAll(), before)
   console.log("PASS: Owned snapshot preserves database records")
 
+
+  // These cases use the actual isolated MongoDB fixture
+  // shapes, without modifying their persisted documents.
+  const pendingOrder = before.orders.find(
+    item => String(item._id) === ids[1]
+  )
+
+  const pendingReservation = before.reservations.find(
+    item => String(item.orderId) === ids[1]
+  )
+
+  const pendingOperation = before.operations.find(
+    item => String(item.orderId) === ids[1]
+  )
+
+  const initialReservation = {
+    ...pendingReservation,
+    status: "reserved",
+    attemptClaimedAt: null
+  }
+
+  const initialOperation = {
+    ...pendingOperation,
+    status: "pending",
+    checkoutReferenceId: "",
+    squareOrderId: "",
+    squarePaymentLinkId: "",
+    paymentUrl: "",
+    squareCreationAttemptClaimedAt: null
+  }
+
+  const classifyPending = (reservation, operation, order = pendingOrder) =>
+    classify({ order, reservation, operation })
+
+  const initial = classifyPending(
+    initialReservation,
+    initialOperation
+  )
+
+  assert.equal(
+    initial.classification,
+    "initial_checkout_pending"
+  )
+  assert.equal(
+    initial.reason,
+    "INITIAL_CHECKOUT_NOT_CLAIMED"
+  )
+
+  console.log("PASS: Fresh unclaimed checkout is not an error")
+
+  const claimedReservation = {
+    ...pendingReservation,
+    status: "claim_pending",
+    attemptClaimedAt: new Date("2026-12-03T00:00:00Z")
+  }
+
+  const claimedOperation = {
+    ...initialOperation,
+    checkoutReferenceId:
+      createV3SquareSafeCheckoutReference({ orderId: ids[1] }),
+    squareCreationAttemptClaimedAt:
+      new Date("2026-12-03T00:00:00Z")
+  }
+
+  const uncertain = classifyPending(
+    claimedReservation,
+    claimedOperation
+  )
+
+  assert.equal(
+    uncertain.classification,
+    "checkout_attempt_uncertain"
+  )
+
+  console.log("PASS: Claimed pending checkout remains uncertain")
+
+  const linked = classifyPending(
+    claimedReservation,
+    {
+      ...claimedOperation,
+      squareOrderId: "synthetic-linked-square-order"
+    }
+  )
+
+  assert.equal(
+    linked.classification,
+    "payment_evidence_required"
+  )
+
+  console.log("PASS: Linked Square order requires payment evidence")
+
+  const partialClaim = classifyPending(
+    initialReservation,
+    claimedOperation
+  )
+
+  assert.equal(
+    partialClaim.classification,
+    "inconsistent_records"
+  )
+
+  const invalidInitialAmount = classifyPending(
+    initialReservation,
+    {
+      ...initialOperation,
+      amountCents: 101
+    }
+  )
+
+  assert.equal(
+    invalidInitialAmount.classification,
+    "inconsistent_records"
+  )
+
+  const missingOperation = classifyPending(
+    initialReservation,
+    null
+  )
+
+  assert.equal(
+    missingOperation.classification,
+    "inconsistent_records"
+  )
+
+  console.log("PASS: Partial claims and missing records held")
+
+  for (const result of [
+    initial,
+    uncertain,
+    linked,
+    partialClaim,
+    invalidInitialAmount,
+    missingOperation
+  ]) {
+    assert.equal(result.customerPaymentConfirmed, false)
+    assert.equal(result.squareCreationAuthorized, false)
+    assert.equal(result.retryAuthorized, false)
+    assert.equal(result.databaseWriteAuthorized, false)
+  }
+
+  console.log("PASS: New states never authorize payment actions")
+
   console.log("PRODUCTION V3 RECOVERY INVENTORY TEST: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
   console.log("SQUARE: NO SDK OR LIVE REQUESTS")

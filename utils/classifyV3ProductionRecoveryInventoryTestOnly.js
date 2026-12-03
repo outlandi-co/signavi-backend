@@ -46,6 +46,42 @@ export function classifyV3ProductionRecoveryInventory({ order, reservation, oper
     )
   }
 
+
+  // The atomic checkout initializer creates an unclaimed
+  // operation with an empty checkout reference. This is
+  // not a payment failure or authorization to create one.
+  if (
+    !Number.isSafeInteger(order.squareExpectedAmountCents) ||
+    order.squareExpectedAmountCents < 1 ||
+    operation.amountCents !== order.squareExpectedAmountCents ||
+    String(order.currency || "").toUpperCase() !== "USD"
+  ) {
+    return blocked(
+      "inconsistent_records",
+      "PRODUCTION_PAYMENT_DETAILS_MISMATCH"
+    )
+  }
+
+  if (
+    order.status === "payment_required" &&
+    order.paymentStatus === "unpaid" &&
+    reservation.status === "reserved" &&
+    reservation.attemptClaimedAt == null &&
+    operation.status === "pending" &&
+    operation.squareCreationAttemptClaimedAt == null &&
+    !operation.checkoutReferenceId &&
+    !operation.squareOrderId &&
+    !operation.squarePaymentLinkId &&
+    !operation.paymentUrl &&
+    !order.squarePaymentId &&
+    !order.squareOrderId
+  ) {
+    return blocked(
+      "initial_checkout_pending",
+      "INITIAL_CHECKOUT_NOT_CLAIMED"
+    )
+  }
+
   const expectedReference =
     createV3SquareSafeCheckoutReference({ orderId: id })
 
@@ -70,6 +106,34 @@ export function classifyV3ProductionRecoveryInventory({ order, reservation, oper
     return blocked(
       "inconsistent_records",
       "CONFLICTING_SQUARE_ORDER_IDENTITY"
+    )
+  }
+
+
+  // A claimed but still pending operation has an uncertain
+  // outcome. Do not infer a failure or authorize a retry.
+  if (
+    order.status === "payment_required" &&
+    order.paymentStatus === "unpaid" &&
+    !order.squarePaymentId &&
+    reservation.status === "claim_pending" &&
+    reservation.attemptClaimedAt != null &&
+    operation.status === "pending" &&
+    operation.squareCreationAttemptClaimedAt != null
+  ) {
+    if (
+      typeof operation.squareOrderId === "string" &&
+      operation.squareOrderId.length > 0
+    ) {
+      return blocked(
+        "payment_evidence_required",
+        "SQUARE_ORDER_REQUIRES_PAYMENT_VERIFICATION"
+      )
+    }
+
+    return blocked(
+      "checkout_attempt_uncertain",
+      "CLAIMED_CHECKOUT_OUTCOME_UNCERTAIN"
     )
   }
 
