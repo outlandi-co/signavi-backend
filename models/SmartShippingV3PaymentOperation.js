@@ -111,6 +111,14 @@ const schema = new mongoose.Schema({
 
 schema.index({ status: 1, updatedAt: 1 })
 
+// Supports the bounded, production-only reconciliation monitor.
+schema.index({
+  environment: 1,
+  status: 1,
+  updatedAt: -1,
+  _id: -1
+})
+
 const SmartShippingV3PaymentOperation =
   mongoose.models.SmartShippingV3PaymentOperation ||
   mongoose.model(
