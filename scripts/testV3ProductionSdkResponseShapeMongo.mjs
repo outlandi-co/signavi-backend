@@ -140,7 +140,7 @@ try {
     idempotencyKey: purchaseKey,
     checkoutReferenceId: reference,
     amountCents: 100,
-    status: "completed",
+    status: "reconciliation_required",
     squareCreationAttemptClaimedAt: new Date(),
     requestOwner: "isolated-owner",
     squareOrderId: squareId,
