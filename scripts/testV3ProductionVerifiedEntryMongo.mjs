@@ -1,5 +1,9 @@
 
 import {
+  runV3ProductionReconciliationHandoffIsolated
+} from "../utils/runV3ProductionReconciliationHandoffIsolated.js"
+
+import {
   coordinateV3ProductionReconciliationIsolated
 } from "../utils/coordinateV3ProductionReconciliationIsolated.js"
 import assert from "node:assert/strict"
@@ -215,7 +219,57 @@ try {
     }
   }
 
-  const success = await verifyAndRecord()
+
+  // Full test-only handoff:
+  // coordinator -> independent verification -> MongoDB recording.
+  const previousHandoffLocation =
+    process.env.SQUARE_PRODUCTION_LOCATION_ID
+
+  let handoff
+
+  try {
+    process.env.SQUARE_PRODUCTION_LOCATION_ID = locationId
+
+    handoff = await runV3ProductionReconciliationHandoffIsolated({
+      orderId: id,
+      connection: mongoose.connection,
+      Order,
+      Reservation,
+      PaymentOperation,
+      expectedLocationId: locationId,
+
+      // Synthetic evidence: no external Square requests.
+      readSquareEvidence: async ({ squareOrderId }) => {
+        evidenceLookups++
+
+        assert.equal(squareOrderId, squareId)
+
+        return {
+          payment,
+          squareOrder
+        }
+      }
+    })
+  } finally {
+    if (previousHandoffLocation === undefined) {
+      delete process.env.SQUARE_PRODUCTION_LOCATION_ID
+    } else {
+      process.env.SQUARE_PRODUCTION_LOCATION_ID =
+        previousHandoffLocation
+    }
+  }
+
+  assert.equal(handoff.verification.verified, true)
+  assert.equal(handoff.verification.recorded, false)
+  assert.equal(handoff.squareCreationAuthorized, false)
+  assert.equal(handoff.retryAuthorized, false)
+
+  const success = handoff.recording
+
+  console.log(
+    "PASS: Single handoff verifies and records payment transactionally"
+  )
+
 
   assert.equal(success.recorded, true)
   assert.equal(success.squareCreationAuthorized, false)
@@ -278,9 +332,9 @@ try {
 
   console.log("PASS: Exactly one matching paid order persists")
 
-  assert.equal(evidenceLookups, 5)
+  assert.equal(evidenceLookups, 6)
 
-  console.log("PASS: All five recording attempts used the evidence lookup")
+  console.log("PASS: All recording attempts used the evidence lookup")
 
   console.log("")
   console.log("STEP 67 VERIFIED ENTRY MONGODB INTEGRATION: PASSED")
