@@ -4,6 +4,7 @@ import {
 } from "../utils/getSquareEnvironmentCredentials.js"
 
 import SmartShippingV3PaymentOperation from "../models/SmartShippingV3PaymentOperation.js"
+import SmartShippingV3ProductionPurchaseReservation from "../models/SmartShippingV3ProductionPurchaseReservation.js"
 import {
   parseV3WebhookOrderReference
 } from "../utils/smartShippingV3WebhookReference.js"
@@ -748,6 +749,47 @@ router.post("/webhook", async (req, res) => {
       // Mandatory fail-closed boundary until durable production
       // reconciliation and its integration tests are implemented.
       return res.sendStatus(200)
+    }
+
+    // Production V3 ownership boundary.
+    // Never allow a V3-owned payment to reach legacy writes.
+    if (squareMode === "production") {
+      const operationBySquareId =
+        await SmartShippingV3PaymentOperation.findOne({
+          environment: "production",
+          squareOrderId: squareOrder.id
+        }).lean()
+
+      if (operationBySquareId) {
+        console.warn("Production V3 Square identity detected")
+        return res.sendStatus(200)
+      }
+
+      const candidateOrder = await resolveOrder(squareOrder)
+
+      if (candidateOrder) {
+        const operationByOrderId =
+          await SmartShippingV3PaymentOperation.findOne({
+            environment: "production",
+            orderId: candidateOrder._id
+          }).lean()
+
+        if (operationByOrderId) {
+          console.warn("Production V3 order identity detected")
+          return res.sendStatus(200)
+        }
+
+        const productionReservation =
+          await SmartShippingV3ProductionPurchaseReservation.findOne({
+            environment: "production",
+            orderId: candidateOrder._id
+          }).lean()
+
+        if (productionReservation) {
+          console.warn("Production V3 purchase reservation detected")
+          return res.sendStatus(200)
+        }
+      }
     }
 
     const matchingInvoices = await Invoice.find({

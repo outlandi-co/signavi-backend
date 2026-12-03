@@ -92,12 +92,15 @@ const setup = ({
   paymentOverride = {},
   squareOrderOverride = {},
   operationOverride = {},
+  operationMissing = false,
+  reservationPresent = false,
   invoiceMatches = [], beforeAtomicUpdate = null
 } = {}) => {
   let handler
   let paidUpdates = 0
   let squareLookups = 0
   let invoiceUpdates = 0
+  let invoiceLookups = 0
 
   const local = structuredClone(initialOrder)
   const verifiedPayment = {
@@ -175,9 +178,12 @@ const setup = ({
   }
 
   const Invoice = {
-    find: () => ({
-      limit: async () => invoiceMatches
-    }),
+    find: () => {
+      invoiceLookups++;
+      return {
+        limit: async () => invoiceMatches
+      };
+    },
     findOneAndUpdate: async () => {
       invoiceUpdates++
       throw new Error("Invoice update requires separate fixture")
@@ -186,11 +192,38 @@ const setup = ({
   }
 
   const PaymentOperation = {
-    findOne: () => ({
-      lean: async () => ({
-        ...structuredClone(operation),
-        ...operationOverride
-      })
+    findOne: query => ({
+      lean: async () => {
+        if (operationMissing) return null;
+
+        const stored = {
+          ...structuredClone(operation),
+          ...operationOverride
+        };
+
+        if (
+          query.environment !== undefined &&
+          query.environment !== stored.environment
+        ) {
+          return null;
+        }
+
+        if (
+          query.squareOrderId !== undefined &&
+          query.squareOrderId !== stored.squareOrderId
+        ) {
+          return null;
+        }
+
+        if (
+          query.orderId !== undefined &&
+          String(query.orderId) !== String(stored.orderId)
+        ) {
+          return null;
+        }
+
+        return stored;
+      }
     })
   }
 
@@ -235,6 +268,26 @@ const setup = ({
       }
     },
     SmartShippingV3PaymentOperation: PaymentOperation,
+    SmartShippingV3ProductionPurchaseReservation: {
+      findOne: query => ({
+        lean: async () => {
+          if (!reservationPresent) return null;
+
+          if (
+            query.environment !== "production" ||
+            String(query.orderId) !== String(local._id)
+          ) {
+            return null;
+          }
+
+          return {
+            environment: "production",
+            orderId: local._id,
+            status: "reconciliation_required"
+          };
+        }
+      })
+    },
     sendReceiptEmail: async () => {
       throw new Error("Receipts disabled in test")
     },
@@ -255,7 +308,9 @@ const setup = ({
     console: {
       log() {},
       warn() {},
-      error() {}
+      error(...args) {
+        console.error("[ISOLATED WEBHOOK ERROR]", ...args);
+      }
     }
   }
 
@@ -345,7 +400,8 @@ const setup = ({
     get handler() { return handler },
     get paidUpdates() { return paidUpdates },
     get squareLookups() { return squareLookups },
-    get invoiceUpdates() { return invoiceUpdates }
+    get invoiceUpdates() { return invoiceUpdates },
+    get invoiceLookups() { return invoiceLookups }
   }
 }
 
@@ -420,6 +476,100 @@ await run("Legacy invoice collision: no write", {
     _id: "synthetic-invoice"
   }]
 });
+
+
+await run("Production V3 missing reference must not write", {
+  initialOrder: {
+    ...makeOrder(),
+    squareOrderId: "synthetic-square-order"
+  },
+  squareOrderOverride: {
+    reference_id: ""
+  }
+});
+
+await run("Production V3 malformed reference must not write", {
+  initialOrder: {
+    ...makeOrder(),
+    squareOrderId: "synthetic-square-order"
+  },
+  squareOrderOverride: {
+    reference_id: "invalid-v3-reference"
+  }
+});
+
+
+{
+  const nonV3 = setup({
+    squareOrderOverride: {
+      reference_id: ""
+    },
+    operationOverride: {
+      squareOrderId: "unrelated-v3-order"
+    }
+  });
+
+  const response = await nonV3.deliver();
+
+  assert.equal(response, 200);
+  assert.equal(nonV3.invoiceLookups, 1);
+  assert.equal(nonV3.invoiceUpdates, 0);
+  assert.equal(nonV3.paidUpdates, 0);
+
+  console.log(
+    "PASS: Unrelated production payment reaches legacy invoice lookup without writes"
+  );
+}
+
+
+{
+  const test = setup({
+    initialOrder: {
+      ...makeOrder(),
+      squareOrderId: "synthetic-square-order"
+    },
+    squareOrderOverride: {
+      reference_id: ""
+    },
+    operationOverride: {
+      squareOrderId: "incorrect-square-order"
+    }
+  });
+
+  assert.equal(await test.deliver(), 200);
+  assert.equal(test.invoiceLookups, 0);
+  assert.equal(test.invoiceUpdates, 0);
+  assert.equal(test.paidUpdates, 0);
+  assert.equal(test.local.paymentStatus, "unpaid");
+
+  console.log(
+    "PASS: V3 order identity blocks mismatched Square operation"
+  );
+}
+
+{
+  const test = setup({
+    initialOrder: {
+      ...makeOrder(),
+      squareOrderId: "synthetic-square-order"
+    },
+    squareOrderOverride: {
+      reference_id: ""
+    },
+    operationMissing: true,
+    reservationPresent: true
+  });
+
+  assert.equal(await test.deliver(), 200);
+  assert.equal(test.invoiceLookups, 0);
+  assert.equal(test.invoiceUpdates, 0);
+  assert.equal(test.paidUpdates, 0);
+  assert.equal(test.local.paymentStatus, "unpaid");
+
+  console.log(
+    "PASS: V3 reservation survives missing operation"
+  );
+}
 
 // Actual local HTTP transport using synthetic credentials.
 
