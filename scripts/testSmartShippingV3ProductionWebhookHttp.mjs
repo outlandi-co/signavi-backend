@@ -56,7 +56,7 @@ const makeOrder = () => ({
 const operation = {
   orderId,
   environment: "production",
-  status: "completed",
+  status: "reconciliation_required",
   requestOwner: "synthetic-owner",
   idempotencyKey: "signavi-v3-production-synthetic",
   checkoutReferenceId: reference,
@@ -86,6 +86,21 @@ const squareOrder = {
     currency: "USD"
   }
 }
+
+
+const initialBinding = verifyV3ProductionWebhookPaymentBinding({
+  order: makeOrder(),
+  operation,
+  payment,
+  squareOrder,
+  expectedLocationId: locationId
+})
+
+assert.equal(initialBinding.bindingVerified, true)
+assert.equal(initialBinding.exactPaidReplay, false)
+assert.equal(initialBinding.databaseWriteAuthorized, false)
+
+console.log("PASS: Valid initial V3 payment binding verified")
 
 const setup = ({
   initialOrder = makeOrder(),
