@@ -87,7 +87,7 @@ export async function recordV3ProductionPaymentTransactionalIsolated({
         reservation.idempotencyKey !== purchaseKey ||
         reservation.claimedByDocumentType !== "order" ||
         String(reservation.claimedByDocumentId) !== id ||
-        operation.status !== "completed" ||
+        operation.status !== "reconciliation_required" ||
         !operation.squareCreationAttemptClaimedAt ||
         operation.amountCents !== verifiedBinding.amountCents ||
         operation.squareOrderId !== verifiedBinding.squareOrderId
@@ -121,11 +121,12 @@ export async function recordV3ProductionPaymentTransactionalIsolated({
         _id: operation._id,
         environment: "production",
         idempotencyKey: purchaseKey,
-        status: "completed",
+        status: "reconciliation_required",
         squareOrderId: verifiedBinding.squareOrderId,
         amountCents: verifiedBinding.amountCents,
         squareCreationAttemptClaimedAt: { $ne: null }
       }, {
+        $set: { status: "completed" },
         $currentDate: { updatedAt: true }
       }, { session })
 

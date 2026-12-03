@@ -85,7 +85,7 @@ const result = await recordV3ProductionPaymentTransactionalIsolated({
       environment: "production",
       orderId: id,
       idempotencyKey: purchaseKey,
-      status: "completed",
+      status: "reconciliation_required",
       amountCents: 100,
       squareOrderId: "fabricated-square-order",
       squareCreationAttemptClaimedAt: new Date()

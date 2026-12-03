@@ -86,7 +86,7 @@ try {
     orderId: orderId,
     environment: "production",
     idempotencyKey: purchaseKey,
-    status: "completed",
+    status: "reconciliation_required",
     amountCents: 100,
     squareOrderId,
     squareCreationAttemptClaimedAt: new Date()

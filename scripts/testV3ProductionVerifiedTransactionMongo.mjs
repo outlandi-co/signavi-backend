@@ -1,4 +1,4 @@
-import assert from "node:assert/strict"
+﻿import assert from "node:assert/strict"
 import mongoose from "mongoose"
 import { MongoMemoryReplSet } from "mongodb-memory-server"
 
@@ -132,7 +132,7 @@ try {
     idempotencyKey: purchaseKey,
     checkoutReferenceId: reference,
     amountCents: 100,
-    status: "completed",
+    status: "reconciliation_required",
     squareCreationAttemptClaimedAt: new Date(),
     requestOwner: "isolated-owner",
     squareOrderId: squareId,

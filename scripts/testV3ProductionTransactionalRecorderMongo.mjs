@@ -74,7 +74,7 @@ async function seed(id) {
     orderId: id,
     idempotencyKey: key(id),
     amountCents: 100,
-    status: "completed",
+    status: "reconciliation_required",
     squareCreationAttemptClaimedAt: new Date(),
     squareOrderId: squareOrderId(id),
     squarePaymentLinkId: `synthetic-link-${id}`,
@@ -149,7 +149,7 @@ try {
       await Reservation.updateOne({
         orderId: ids.reservationDrift
       }, {
-        $set: { status: "reconciliation_required" }
+        $set: { status: "completed" }
       })
     })
   )
