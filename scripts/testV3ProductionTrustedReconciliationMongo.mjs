@@ -1,3 +1,6 @@
+import {
+  createV3TrustedReconciliationAdapter
+} from "../utils/createV3TrustedReconciliationAdapter.js"
 ﻿import assert from "node:assert/strict"
 import mongoose from "mongoose"
 import { MongoMemoryReplSet } from "mongodb-memory-server"
@@ -438,6 +441,153 @@ try {
     ).length,
     "rejected"
   )
+
+
+  // Third isolated order: test the complete Square SDK adapter path.
+  const sdkId = "507f191e810c19729de8640b"
+  const sdkPurchaseKey =
+    "signavi-v3-production-purchase-" + sdkId
+  const sdkReference =
+    createV3SquareSafeCheckoutReference({ orderId: sdkId })
+  const sdkOrderId = "isolated-square-order-sdk"
+  const sdkPaymentId = "isolated-square-payment-sdk"
+
+  await Order.create({
+    _id: sdkId,
+    status: "payment_required",
+    paymentStatus: "unpaid",
+    squareEnvironment: "production",
+    squareExpectedAmountCents: 100,
+    currency: "USD",
+    squarePaymentId: "",
+    squareOrderId: ""
+  })
+
+  await Reservation.create({
+    environment: "production",
+    orderId: sdkId,
+    purchaseKey: sdkPurchaseKey,
+    idempotencyKey: sdkPurchaseKey,
+    claimedByDocumentType: "order",
+    claimedByDocumentId: sdkId,
+    status: "claim_pending",
+    attemptClaimedAt: new Date()
+  })
+
+  await PaymentOperation.create({
+    environment: "production",
+    orderId: sdkId,
+    idempotencyKey: sdkPurchaseKey,
+    checkoutReferenceId: sdkReference,
+    amountCents: 100,
+    status: "reconciliation_required",
+    squareCreationAttemptClaimedAt: new Date(),
+    requestOwner: "trusted-sdk-owner",
+    squareOrderId: sdkOrderId,
+    squarePaymentLinkId: "trusted-sdk-link",
+    paymentUrl: "https://square.link/u/trusted-sdk"
+  })
+
+  let sdkOrderReads = 0
+  let sdkPaymentReads = 0
+  let injectAliasConflict = true
+
+  const mockSquareClient = {
+    orders: {
+      get: async (request, options) => {
+        sdkOrderReads++
+        assert.deepEqual(request, { orderId: sdkOrderId })
+        assert.equal(options.maxRetries, 0)
+
+        return {
+          order: {
+            id: sdkOrderId,
+            locationId,
+            referenceId: sdkReference,
+            totalMoney: { amount: 100n, currency: "USD" },
+            tenders: [{ paymentId: sdkPaymentId }]
+          }
+        }
+      }
+    },
+    payments: {
+      get: async (request, options) => {
+        sdkPaymentReads++
+        assert.deepEqual(request, { paymentId: sdkPaymentId })
+        assert.equal(options.maxRetries, 0)
+
+        return {
+          payment: {
+            id: sdkPaymentId,
+            orderId: sdkOrderId,
+            locationId,
+            status: "COMPLETED",
+            amountMoney: { amount: 100n, currency: "USD" },
+            ...(injectAliasConflict
+              ? { location_id: "conflicting-location" }
+              : {})
+          }
+        }
+      }
+    }
+  }
+
+  const sdkAdapter = createV3TrustedReconciliationAdapter({
+    testClient: mockSquareClient,
+    testDependencies: {
+      connection: mongoose.connection,
+      Order,
+      Reservation,
+      PaymentOperation,
+      expectedLocationId: locationId
+    }
+  })
+
+  await assert.rejects(
+    sdkAdapter.reconcile({ orderId: sdkId }),
+    /SQUARE_EVIDENCE_ALIAS_CONFLICT/
+  )
+
+  const beforeSdkRecording = await Order.findById(sdkId).lean()
+  assert.equal(beforeSdkRecording.paymentStatus, "unpaid")
+
+  console.log("PASS: Conflicting SDK aliases rejected")
+
+  injectAliasConflict = false
+
+  const sdkRecorded = await sdkAdapter.reconcile({
+    orderId: sdkId
+  })
+
+  assert.equal(sdkRecorded.recorded, true)
+  assert.equal(sdkRecorded.squareCreationAuthorized, false)
+  assert.equal(sdkRecorded.retryAuthorized, false)
+
+  const sdkSavedOrder = await Order.findById(sdkId).lean()
+  const sdkSavedOperation = await PaymentOperation.findOne({
+    environment: "production",
+    orderId: sdkId
+  }).lean()
+
+  assert.equal(sdkSavedOrder.status, "paid")
+  assert.equal(sdkSavedOrder.paymentStatus, "paid")
+  assert.equal(sdkSavedOrder.squarePaymentId, sdkPaymentId)
+  assert.equal(sdkSavedOrder.squareOrderId, sdkOrderId)
+  assert.equal(sdkSavedOperation.status, "completed")
+
+  console.log("PASS: Square SDK adapter records verified payment")
+
+  const sdkReplay = await sdkAdapter.reconcile({
+    orderId: sdkId
+  })
+
+  assert.equal(sdkReplay.recorded, false)
+  assert.equal(sdkReplay.replay, true)
+  assert.equal(sdkReplay.retryAuthorized, false)
+  assert.equal(sdkOrderReads, 3)
+  assert.equal(sdkPaymentReads, 3)
+
+  console.log("PASS: Square SDK adapter recognizes paid replay")
 
   console.log("TRUSTED V3 RECONCILIATION MONGODB: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
