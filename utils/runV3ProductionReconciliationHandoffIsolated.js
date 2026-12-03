@@ -1,3 +1,7 @@
+
+import {
+  recoverV3ProductionUncertainRecordingIsolated
+} from "./recoverV3ProductionUncertainRecordingIsolated.js"
 ﻿import {
   coordinateV3ProductionReconciliationIsolated
 } from "./coordinateV3ProductionReconciliationIsolated.js"
@@ -77,8 +81,20 @@ export async function runV3ProductionReconciliationHandoffIsolated({
   // binding again, then delegate to the existing transaction.
   //
   // Never accept a caller-provided verifiedBinding.
-  const recording =
-    await recordV3ProductionVerifiedEntryIsolated({
+
+  if (
+    !Number.isSafeInteger(verification.amountCents) ||
+    verification.amountCents < 1 ||
+    !verification.squarePaymentId ||
+    !verification.squareOrderId
+  ) {
+    throw new Error("VERIFIED_RECOVERY_IDENTITY_REQUIRED")
+  }
+
+  // The verified-entry recorder independently retrieves and
+  // checks evidence. Never pass it a caller-supplied binding.
+  const attemptRecording = () =>
+    recordV3ProductionVerifiedEntryIsolated({
       orderId,
       connection,
       Order,
@@ -87,6 +103,51 @@ export async function runV3ProductionReconciliationHandoffIsolated({
       lookupSquareEvidence: readSquareEvidence,
       expectedLocationId
     })
+
+  // Exact paid replays are read-only and must not be classified
+  // as a new recording attempt.
+  if (verification.exactPaidReplay === true) {
+    const recording = await attemptRecording()
+
+    if (recording?.replay !== true || recording.recorded !== false) {
+      throw new Error("PAID_REPLAY_VERIFICATION_FAILED")
+    }
+
+    return Object.freeze({
+      verification,
+      recording,
+      recovery: null,
+      squareCreationAuthorized: false,
+      retryAuthorized: false
+    })
+  }
+
+  let recording = null
+
+  // One recording attempt only. On failure, the existing
+  // recovery module reads durable order state once.
+  const recovery =
+    await recoverV3ProductionUncertainRecordingIsolated({
+      orderId,
+      Order,
+      squarePaymentId: verification.squarePaymentId,
+      squareOrderId: verification.squareOrderId,
+      amountCents: verification.amountCents,
+      attemptRecording: async () => {
+        recording = await attemptRecording()
+        return recording
+      }
+    })
+
+  // "unknown" and "hold" are not permission to record
+  // or create another payment.
+  return Object.freeze({
+    verification,
+    recording,
+    recovery,
+    squareCreationAuthorized: false,
+    retryAuthorized: false
+  })
 
   // Do not retry uncertain recording failures here.
   // Such outcomes require durable-state recovery.

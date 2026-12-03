@@ -83,6 +83,7 @@ export async function coordinateV3ProductionReconciliationIsolated({
   return Object.freeze({
     verified: true,
     orderId: id,
+    amountCents: operation.amountCents,
     squareOrderId: binding.squareOrderId,
     squarePaymentId: binding.squarePaymentId,
     exactPaidReplay: binding.exactPaidReplay === true,

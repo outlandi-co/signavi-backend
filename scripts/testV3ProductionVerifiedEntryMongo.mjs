@@ -1,5 +1,9 @@
 
 import {
+  recoverV3ProductionUncertainRecordingIsolated
+} from "../utils/recoverV3ProductionUncertainRecordingIsolated.js"
+
+import {
   runV3ProductionReconciliationHandoffIsolated
 } from "../utils/runV3ProductionReconciliationHandoffIsolated.js"
 
@@ -220,6 +224,83 @@ try {
   }
 
 
+
+  // Simulate a failure after coordinator verification, but
+  // before the recorder can verify evidence or write to MongoDB.
+  // Recovery must read durable state without another attempt.
+  const uncertainPreviousLocation =
+    process.env.SQUARE_PRODUCTION_LOCATION_ID
+
+  let uncertainLookups = 0
+
+  try {
+    process.env.SQUARE_PRODUCTION_LOCATION_ID = locationId
+
+    const uncertain =
+      await runV3ProductionReconciliationHandoffIsolated({
+        orderId: id,
+        connection: mongoose.connection,
+        Order,
+        Reservation,
+        PaymentOperation,
+        expectedLocationId: locationId,
+
+        readSquareEvidence: async ({ squareOrderId }) => {
+          evidenceLookups++
+          uncertainLookups++
+
+          assert.equal(squareOrderId, squareId)
+
+          if (uncertainLookups === 1) {
+            return { payment, squareOrder }
+          }
+
+          throw new Error("SIMULATED_EVIDENCE_LOOKUP_FAILURE")
+        }
+      })
+
+    assert.equal(uncertainLookups, 2)
+    assert.equal(uncertain.recording, null)
+    assert.equal(uncertain.recovery.outcome, "unknown")
+    assert.equal(
+      uncertain.recovery.reason,
+      "PAYMENT_NOT_RECORDED"
+    )
+    assert.equal(uncertain.recovery.retryAuthorized, false)
+    assert.equal(
+      uncertain.recovery.paymentCreationAuthorized,
+      false
+    )
+    assert.equal(uncertain.retryAuthorized, false)
+    assert.equal(uncertain.squareCreationAuthorized, false)
+
+    const afterUncertain = await Order.findById(id).lean()
+    assert.equal(afterUncertain.status, "payment_required")
+    assert.equal(afterUncertain.paymentStatus, "unpaid")
+
+    const operationAfterUncertain =
+      await PaymentOperation.findOne({
+        orderId: id,
+        environment: "production"
+      }).lean()
+
+    assert.equal(
+      operationAfterUncertain.status,
+      "reconciliation_required"
+    )
+
+    console.log(
+      "PASS: Uncertain recording remains unpaid without retry"
+    )
+  } finally {
+    if (uncertainPreviousLocation === undefined) {
+      delete process.env.SQUARE_PRODUCTION_LOCATION_ID
+    } else {
+      process.env.SQUARE_PRODUCTION_LOCATION_ID =
+        uncertainPreviousLocation
+    }
+  }
+
   // Full test-only handoff:
   // coordinator -> independent verification -> MongoDB recording.
   const previousHandoffLocation =
@@ -260,6 +341,16 @@ try {
   }
 
   assert.equal(handoff.verification.verified, true)
+  assert.equal(handoff.recovery.outcome, "recorded")
+  assert.equal(
+    handoff.recovery.reason,
+    "RECORDING_ACKNOWLEDGED"
+  )
+  assert.equal(handoff.recovery.retryAuthorized, false)
+  assert.equal(handoff.recovery.paymentCreationAuthorized, false)
+
+  console.log("PASS: Recovery acknowledges verified recording")
+
   assert.equal(handoff.verification.recorded, false)
   assert.equal(handoff.squareCreationAuthorized, false)
   assert.equal(handoff.retryAuthorized, false)
@@ -280,6 +371,50 @@ try {
   assert.equal(saved.paymentStatus, "paid")
   assert.equal(saved.squarePaymentId, paymentId)
   assert.equal(saved.squareOrderId, squareId)
+
+  // Simulate an acknowledgment lost AFTER a successful commit.
+  // The order is already paid in the isolated database.
+  // Recovery must read durable state, not record again.
+  let recoveryAttempts = 0
+
+  const recovered =
+    await recoverV3ProductionUncertainRecordingIsolated({
+      orderId: id,
+      Order,
+      squarePaymentId: paymentId,
+      squareOrderId: squareId,
+      amountCents: 100,
+
+      attemptRecording: async () => {
+        recoveryAttempts++
+        throw new Error("SIMULATED_LOST_COMMIT_ACKNOWLEDGMENT")
+      }
+    })
+
+  assert.equal(recoveryAttempts, 1)
+  assert.equal(
+    recovered.outcome,
+    "matching_payment_recorded"
+  )
+  assert.equal(
+    recovered.reason,
+    "EXACT_DURABLE_PAYMENT_MATCH"
+  )
+  assert.equal(recovered.retryAuthorized, false)
+  assert.equal(recovered.paymentCreationAuthorized, false)
+  assert.equal(recovered.databaseWriteAuthorized, false)
+
+  const paidAfterRecovery = await Order.findById(id).lean()
+
+  assert.equal(paidAfterRecovery.status, "paid")
+  assert.equal(paidAfterRecovery.paymentStatus, "paid")
+  assert.equal(paidAfterRecovery.squarePaymentId, paymentId)
+  assert.equal(paidAfterRecovery.squareOrderId, squareId)
+
+  console.log(
+    "PASS: Lost acknowledgment recovered from durable payment"
+  )
+
 
   console.log("PASS: Real verifier accepts synthetic Square lookup fixtures")
   console.log("PASS: Transaction durably records verified payment")
@@ -332,7 +467,7 @@ try {
 
   console.log("PASS: Exactly one matching paid order persists")
 
-  assert.equal(evidenceLookups, 6)
+  assert.equal(evidenceLookups, 8)
 
   console.log("PASS: All recording attempts used the evidence lookup")
 
