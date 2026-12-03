@@ -87,6 +87,7 @@ console.log("\nÃ°Å¸â€Â¥ SERVER READY Ã°Å¸Å¡â‚¬\n")
 
 const allowedOrigins = [
   "https://signavistudio.store",
+  "https://signavi-studio-fp66uzmg0-signavistudio-9574s-projects.vercel.app",
   "https://www.signavistudio.store",
   "https://signavi.store",
   "https://www.signavi.store",
