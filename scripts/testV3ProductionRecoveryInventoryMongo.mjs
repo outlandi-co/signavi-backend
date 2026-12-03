@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import {
+  readV3ProductionRecoveryInventorySnapshotTestOnly
+} from "../utils/readV3ProductionRecoveryInventorySnapshotTestOnly.js"
+import {
   readV3ProductionRecoveryInventoryTestOnly
 } from "../utils/readV3ProductionRecoveryInventoryTestOnly.js"
 import {
@@ -495,6 +498,81 @@ try {
   console.log("PASS: Concurrent snapshot test restored fixtures")
 
 
+
+
+  const ownedSnapshot =
+    await readV3ProductionRecoveryInventorySnapshotTestOnly({
+      connection: mongoose.connection,
+      orderCollection,
+      reservationCollection,
+      operationCollection
+    })
+
+  assert.equal(ownedSnapshot.total, 4)
+  assert.equal(ownedSnapshot.returned, 4)
+  assert.equal(ownedSnapshot.authoritativeSquareEvidence, false)
+
+  const ownedById = new Map(
+    ownedSnapshot.items.map(item => [item.orderId, item])
+  )
+
+  assert.equal(
+    ownedById.get(ids[0]).classification,
+    "checkout_unresolved"
+  )
+  assert.equal(
+    ownedById.get(ids[1]).classification,
+    "payment_evidence_required"
+  )
+  assert.equal(
+    ownedById.get(ids[2]).classification,
+    "recorded_consistent"
+  )
+  assert.equal(
+    ownedById.get(ids[3]).classification,
+    "inconsistent_records"
+  )
+
+  console.log("PASS: Wrapper owns snapshot transaction")
+
+  await assert.rejects(
+    readV3ProductionRecoveryInventorySnapshotTestOnly({
+      connection: mongoose.connection,
+      orderCollection,
+      reservationCollection,
+      operationCollection: {
+        countDocuments: async () => {
+          throw new Error("SYNTHETIC_SNAPSHOT_READ_FAILED")
+        }
+      }
+    }),
+    /SYNTHETIC_SNAPSHOT_READ_FAILED/
+  )
+
+  console.log("PASS: Snapshot read failure propagates")
+
+  const wrapperEnvironment = process.env.NODE_ENV
+
+  try {
+    process.env.NODE_ENV = "production"
+
+    await assert.rejects(
+      readV3ProductionRecoveryInventorySnapshotTestOnly({
+        connection: mongoose.connection,
+        orderCollection,
+        reservationCollection,
+        operationCollection
+      }),
+      /PRODUCTION_RECOVERY_INVENTORY_DISABLED/
+    )
+  } finally {
+    process.env.NODE_ENV = wrapperEnvironment
+  }
+
+  console.log("PASS: Snapshot wrapper refuses production execution")
+
+  assert.deepEqual(await readAll(), before)
+  console.log("PASS: Owned snapshot preserves database records")
 
   console.log("PRODUCTION V3 RECOVERY INVENTORY TEST: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
