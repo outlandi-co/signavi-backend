@@ -1217,6 +1217,102 @@ try {
   console.log("PASS: No durable recording after ambiguous abort")
   console.log("PASS: One commit attempt, no automatic retry")
 
+
+  // Diagnostic: fail before commit, then fail session cleanup.
+  // This checks which error the recorder exposes.
+  const beforeCleanupFailure = await readRollbackState()
+
+  let cleanupSessions = 0
+  let cleanupAborts = 0
+  let cleanupCommits = 0
+  let cleanupEnds = 0
+
+  const cleanupFailureConnection = {
+    async startSession() {
+      cleanupSessions++
+
+      const session = await mongoose.connection.startSession()
+
+      const originalAbort =
+        session.abortTransaction.bind(session)
+      const originalCommit =
+        session.commitTransaction.bind(session)
+      const originalEnd =
+        session.endSession.bind(session)
+
+      session.abortTransaction = async (...args) => {
+        cleanupAborts++
+        return originalAbort(...args)
+      }
+
+      session.commitTransaction = async (...args) => {
+        cleanupCommits++
+        return originalCommit(...args)
+      }
+
+      session.endSession = async (...args) => {
+        cleanupEnds++
+        await originalEnd(...args)
+        throw new Error("SIMULATED_SESSION_CLEANUP_FAILURE")
+      }
+
+      return session
+    }
+  }
+
+  let exposedCleanupError
+
+  try {
+    await reconcileV3ProductionPaymentTrusted({
+      orderId: rollbackId,
+      testDependencies: {
+        ...testDependencies,
+        connection: cleanupFailureConnection,
+        Order: rollbackOrderModel,
+        readSquareEvidence: async ({ squareOrderId }) => {
+          assert.equal(squareOrderId, rollbackSquareOrderId)
+
+          return {
+            payment: {
+              ...payment,
+              id: rollbackPaymentId,
+              order_id: rollbackSquareOrderId
+            },
+            squareOrder: {
+              ...squareOrder,
+              id: rollbackSquareOrderId,
+              reference_id: rollbackReference
+            }
+          }
+        }
+      }
+    })
+  } catch (error) {
+    exposedCleanupError = error
+  }
+
+  assert.ok(exposedCleanupError)
+  assert.equal(
+    exposedCleanupError.message,
+    "SIMULATED_PRE_COMMIT_ORDER_FAILURE"
+  )
+
+  assert.equal(cleanupSessions, 1)
+  assert.equal(cleanupAborts, 1)
+  assert.equal(cleanupCommits, 0)
+  assert.equal(cleanupEnds, 1)
+  assert.deepEqual(
+    await readRollbackState(),
+    beforeCleanupFailure
+  )
+
+  console.log("PASS: Session cleanup error reproduced")
+  console.log("PASS: Pre-commit transaction still aborted")
+  console.log("PASS: Cleanup failure caused no durable writes")
+  console.log(
+    "PASS: Original transaction error survives cleanup failure"
+  )
+
   console.log("TRUSTED V3 RECONCILIATION MONGODB: PASSED")
   console.log("DATABASE: ISOLATED REPLICA SET")
   console.log("SQUARE: SYNTHETIC EVIDENCE ONLY")

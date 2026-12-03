@@ -323,7 +323,12 @@ export async function reconcileV3ProductionPaymentTrusted({
     })
   } finally {
     if (!sessionClosed) {
-      await session.endSession()
+      try {
+        await session.endSession()
+      } catch {
+        // Cleanup must not mask a transaction error or
+        // replace an already determined reconciliation outcome.
+      }
     }
   }
 }
