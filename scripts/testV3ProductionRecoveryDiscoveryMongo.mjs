@@ -196,6 +196,29 @@ try {
   assert.equal(limited.sourceTotals.operations, 3)
   console.log("PASS: Truncated discovery marked incomplete")
 
+  assert.equal(limited.returned, 0)
+  assert.deepEqual(limited.items, [])
+  assert.equal(
+    limited.coverageReason,
+    "INCOMPLETE_SOURCE_COVERAGE"
+  )
+
+  console.log("PASS: Incomplete scan suppresses case classifications")
+
+  const limitedTwo =
+    await discoverV3ProductionRecoveryTestOnly({
+      ...args,
+      limit: 2
+    })
+
+  assert.equal(limitedTwo.coverageComplete, false)
+  assert.equal(limitedTwo.returned, 0)
+  assert.deepEqual(limitedTwo.items, [])
+
+  console.log("PASS: Different scan limits fail closed")
+
+
+
   for (const item of inventory.items) {
     assert.equal(item.customerPaymentConfirmed, false)
     assert.equal(item.databaseWriteAuthorized, false)

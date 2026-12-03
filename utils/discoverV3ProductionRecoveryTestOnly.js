@@ -92,6 +92,31 @@ export async function discoverV3ProductionRecoveryTestOnly({
       .limit(limit)
       .toArray()
 
+
+    // Never classify individual records from independently
+    // truncated source scans. A matching record may exist
+    // outside one of the two result windows.
+    if (
+      reservations.length !== reservationTotal ||
+      operations.length !== operationTotal
+    ) {
+      return Object.freeze({
+        authoritativeSquareEvidence: false,
+        databaseWriteAuthorized: false,
+        squareCreationAuthorized: false,
+        retryAuthorized: false,
+        sourceTotals: Object.freeze({
+          reservations: reservationTotal,
+          operations: operationTotal
+        }),
+        coverageComplete: false,
+        coverageReason: "INCOMPLETE_SOURCE_COVERAGE",
+        limitPerSource: limit,
+        returned: 0,
+        items: Object.freeze([])
+      })
+    }
+
     const entries = new Map()
 
     for (const reservation of reservations) {
