@@ -41,6 +41,7 @@ const operationModel = {
       environment: "production",
       status: "reconciliation_required"
     })
+    assert.equal(Object.hasOwn(filter, "$or"), false)
 
     if (readFailure) {
       throw new Error("SYNTHETIC_DATABASE_FAILURE")
@@ -66,11 +67,11 @@ const operationModel = {
         return chain
       },
       sort(sort) {
-        assert.deepEqual(sort, { updatedAt: -1 })
+        assert.deepEqual(sort, { updatedAt: -1, _id: -1 })
         return chain
       },
       limit(limit) {
-        assert.equal(limit, 25)
+        assert.equal(limit, 26)
         return chain
       },
       async lean() {
@@ -203,6 +204,14 @@ try {
     503
   )
 
+  assert.deepEqual(admin.body.data.pagination, {
+    pageSize: 25,
+    hasMore: false,
+    nextCursor: null
+  })
+
+  console.log("PASS: Actual router returns pagination metadata")
+
   const serialized = JSON.stringify(admin.body)
 
   for (const sensitive of [
@@ -237,6 +246,22 @@ try {
   assert.equal(alertCalls, callsBeforeUnauthorizedPost)
 
   console.log("PASS: Unauthorized POST cannot reach alert service")
+
+  for (const invalid of [
+    "?pageSize=26",
+    "?pageSize=0",
+    "?cursor=invalid",
+    "?environment=sandbox"
+  ]) {
+    const invalidResponse = await request(url + invalid, {
+      token: adminToken
+    })
+
+    assert.equal(invalidResponse.status, 400)
+    assert.equal(invalidResponse.body.success, false)
+  }
+
+  console.log("PASS: Invalid pagination queries rejected")
 
   readFailure = true
 

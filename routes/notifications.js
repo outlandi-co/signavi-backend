@@ -2,6 +2,10 @@ import express from "express"
 import Notification from "../models/Notification.js"
 import SmartShippingV3PaymentOperation from "../models/SmartShippingV3PaymentOperation.js"
 import { createV3ReconciliationAlert } from "../utils/createV3ReconciliationAlert.js"
+import {
+  parseV3ProductionMonitorPageQuery,
+  encodeV3ProductionMonitorCursor
+} from "../utils/v3ProductionMonitorCursor.js"
 
 const router = express.Router()
 
@@ -11,24 +15,49 @@ const router = express.Router()
  * Authentication and admin authorization are enforced
  * by the /api/notifications mount in server.js.
  */
-router.get("/v3/reconciliation", async (_req, res) => {
+router.get("/v3/reconciliation", async (req, res) => {
+  let page
+
   try {
-    const filter = { environment: "production", status: "reconciliation_required" }
+    page = parseV3ProductionMonitorPageQuery(req.query)
+  } catch {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid reconciliation pagination query"
+    })
+  }
+
+  try {
+    const filter = page.filter
+
+    const totalFilter = {
+      environment: "production",
+      status: "reconciliation_required"
+    }
 
     const [total, operations] = await Promise.all([
-      SmartShippingV3PaymentOperation.countDocuments(filter),
+      SmartShippingV3PaymentOperation.countDocuments(totalFilter),
       SmartShippingV3PaymentOperation.find(filter)
         .select("orderId status updatedAt squareDiagnostic")
-        .sort({ updatedAt: -1 })
-        .limit(25)
+        .sort(page.sort)
+        .limit(page.fetchLimit)
         .lean()
     ])
+
+    const hasMore = operations.length > page.pageSize
+    const visible = operations.slice(0, page.pageSize)
+
+    const nextCursor = hasMore
+      ? encodeV3ProductionMonitorCursor(
+          visible[visible.length - 1]
+        )
+      : null
 
     return res.json({
       success: true,
       data: {
         totalRequiringReconciliation: total,
-        operations: operations.map(operation => ({
+        operations: visible.map(operation => ({
           orderId: String(operation.orderId),
           status: operation.status,
           updatedAt: operation.updatedAt,
@@ -45,7 +74,12 @@ router.get("/v3/reconciliation", async (_req, res) => {
                 ? operation.squareDiagnostic.httpStatus
                 : null
           }
-        }))
+        })),
+        pagination: {
+          pageSize: page.pageSize,
+          hasMore,
+          nextCursor
+        }
       }
     })
   } catch (error) {

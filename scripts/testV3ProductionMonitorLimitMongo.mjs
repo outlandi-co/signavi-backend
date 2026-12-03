@@ -183,6 +183,71 @@ try {
   console.log("PASS: Response limited to 25 unique cases")
   console.log("PASS: Sandbox and other statuses excluded")
 
+  assert.equal(body.data.pagination.pageSize, 25)
+  assert.equal(body.data.pagination.hasMore, true)
+  assert.equal(
+    typeof body.data.pagination.nextCursor,
+    "string"
+  )
+
+  console.log("PASS: First HTTP page exposes next cursor")
+
+  const secondUrl =
+    `http://127.0.0.1:${server.address().port}` +
+    "/api/notifications/v3/reconciliation" +
+    "?cursor=" +
+    encodeURIComponent(body.data.pagination.nextCursor)
+
+  const secondResponse = await fetch(secondUrl, {
+    headers: {
+      Authorization: `Bearer ${token}`
+    }
+  })
+
+  assert.equal(secondResponse.status, 200)
+
+  const secondBody = await secondResponse.json()
+
+  assert.equal(secondBody.success, true)
+  assert.equal(
+    secondBody.data.totalRequiringReconciliation,
+    30
+  )
+  assert.equal(secondBody.data.operations.length, 5)
+  assert.equal(secondBody.data.pagination.hasMore, false)
+  assert.equal(secondBody.data.pagination.nextCursor, null)
+
+  console.log("PASS: Second HTTP page returns five records")
+  console.log("PASS: Total remains 30 on both pages")
+
+  const allIds = [
+    ...body.data.operations,
+    ...secondBody.data.operations
+  ].map(item => item.orderId)
+
+  assert.equal(allIds.length, 30)
+  assert.equal(new Set(allIds).size, 30)
+  assert.deepEqual(
+    new Set(allIds),
+    new Set(productionIds)
+  )
+
+  console.log("PASS: All 30 records accessible over HTTP")
+  console.log("PASS: No duplicate or missing records")
+
+  const secondSerialized = JSON.stringify(secondBody)
+
+  for (const secret of [
+    "SENSITIVE_PAYMENT_URL",
+    "SENSITIVE_INTERNAL_ERROR",
+    "signavi-v3-monitor-limit"
+  ]) {
+    assert.equal(secondSerialized.includes(secret), false)
+  }
+
+  console.log("PASS: Second-page sensitive fields excluded")
+
+
   const serialized = JSON.stringify(body)
 
   assert.equal(serialized.includes("SENSITIVE_PAYMENT_URL"), false)
